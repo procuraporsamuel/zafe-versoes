@@ -1,64 +1,95 @@
 name: Assinar versão do ZAFE
-# Só roda quando o dono clica em "Run workflow", e só recebe a chave depois da
-# aprovação no ambiente "assinatura". Não usa actions de terceiros de propósito.
+# Só roda quando alguém com acesso ao repositório clica em "Run workflow".
+# Gera o instalador a partir da main do código e só recebe a chave depois da
+# aprovação do dono no ambiente "assinatura".
 on:
   workflow_dispatch:
     inputs:
       versao:
-        description: 'Versão a assinar, por exemplo 3.0.17'
+        description: 'Versão a assinar, por exemplo 3.0.18'
         required: true
         type: string
 run-name: Assinar ZAFE ${{ inputs.versao }}
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: assinar
 jobs:
-  assinar:
-    name: Assinar e publicar
+  gerar:
+    name: Gerar instalador
     if: github.ref == 'refs/heads/main'
-    environment: assinatura
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      sha256: ${{ steps.gerar.outputs.sha256 }}
     env:
       VERSAO: ${{ inputs.versao }}
-      CODIGO: procuraporsamuel/CheckupTI
     steps:
       - name: Conferir a versão
         run: printf '%s' "$VERSAO" | grep -Eqx '[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}'
-      - name: Baixar o instalador gerado pela main
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: publico
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - name: Baixar o código da main
         env:
-          GH_TOKEN: ${{ secrets.ZAFE_LEITURA_CODIGO }}
+          ZAFE_CODIGO: ${{ secrets.ZAFE_CODIGO }}
+        run: publico/baixar-codigo.sh main codigo
+      - id: gerar
+        name: Testar e gerar
+        run: |
+          set -eu
+          versao=$(sed -n 's/^const version = "\([0-9.]*\)".*/\1/p' codigo/rc5/Fonte/main.go)
+          [ "$versao" = "$VERSAO" ] || { echo "A main está na versão $versao, não na $VERSAO."; exit 1; }
+          publico/quieto.sh 'Testes e geração' bash codigo/rc5/Fonte/build-production-auto.sh "$RUNNER_TEMP/pacote"
+          mkdir "$RUNNER_TEMP/saida"
+          mv "$RUNNER_TEMP/pacote/ZAFE-Setup-$VERSAO-Candidato.exe" "$RUNNER_TEMP/saida/ZAFE-Setup.exe"
+          sha256=$(sha256sum < "$RUNNER_TEMP/saida/ZAFE-Setup.exe" | cut -d' ' -f1)
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          echo "ZAFE $VERSAO, commit $(git -C codigo rev-parse --short HEAD), SHA-256 $sha256" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: instalador
+          path: ${{ runner.temp }}/saida/ZAFE-Setup.exe
+          if-no-files-found: error
+          retention-days: 30
+  assinar:
+    # Não usa actions de terceiros nem baixa o código do ZAFE: este trabalho recebe a chave.
+    name: Assinar e publicar
+    needs: gerar
+    environment: assinatura
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    env:
+      VERSAO: ${{ inputs.versao }}
+      SHA256: ${{ needs.gerar.outputs.sha256 }}
+    steps:
+      - name: Baixar o instalador gerado e o script deste repositório
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           cd "$RUNNER_TEMP"
-          # O artefato mais novo com esse nome, desde que venha do fluxo certo e da main.
-          gh api "repos/$CODIGO/actions/artifacts?name=zafe-$VERSAO&per_page=100" \
-            --jq '[.artifacts[]|select(.expired|not)]|sort_by(.created_at)|reverse[]|"\(.id) \(.workflow_run.id)"' > lista
-          achado=
-          while read -r artefato execucao; do
-            origem=$(gh api "repos/$CODIGO/actions/runs/$execucao" --jq '"\(.path) \(.head_branch) \(.conclusion) \(.head_repository.full_name)"')
-            if [ "$origem" = ".github/workflows/zafe-gerar-versao.yml main success $CODIGO" ]; then achado=$artefato; break; fi
-          done < lista
-          [ -n "$achado" ] || { echo "A versão $VERSAO não foi gerada pela main nos últimos 30 dias."; exit 1; }
-          gh api "repos/$CODIGO/actions/artifacts/$achado/zip" > pacote.zip
-          unzip -q pacote.zip ZAFE-Setup.exe
-          sha256sum ZAFE-Setup.exe | cut -d' ' -f1 > sha256
-          echo "ZAFE $VERSAO, SHA-256 $(cat sha256)" >> "$GITHUB_STEP_SUMMARY"
-      - name: Baixar o script deste repositório
-        run: |
-          git clone -q "https://github.com/$GITHUB_REPOSITORY.git" "$RUNNER_TEMP/script"
-          git -C "$RUNNER_TEMP/script" checkout -q "$GITHUB_SHA"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name instalador
+          git clone -q "https://github.com/$GITHUB_REPOSITORY.git" script
+          git -C script checkout -q "$GITHUB_SHA"
       - name: Assinar
         env:
           ZAFE_CHAVE_ASSINATURA: ${{ secrets.ZAFE_CHAVE_ASSINATURA }}
         run: |
           cd "$RUNNER_TEMP"
-          node script/assinar-versao.cjs ZAFE-Setup.exe "$(cat sha256)" "$VERSAO" versao.json
+          node script/assinar-versao.cjs ZAFE-Setup.exe "$SHA256" "$VERSAO" versao.json
       - name: Publicar
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd "$RUNNER_TEMP"
           gh release create "v$VERSAO" ZAFE-Setup.exe versao.json --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "ZAFE $VERSAO" --notes "Instalador assinado. SHA-256: $(cat sha256)" --latest
+            --title "ZAFE $VERSAO" --notes "Instalador assinado. SHA-256: $SHA256" --latest

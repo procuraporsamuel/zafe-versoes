@@ -1,0 +1,71 @@
+name: Publicar o painel do ZAFE
+# Só roda quando alguém clica em "Run workflow". A saída fica escondida (quieto.sh).
+on:
+  workflow_dispatch:
+    inputs:
+      commit_homologado:
+        description: 'Vazio = só conferir. Para PUBLICAR, informe o commit atual da main do código.'
+        required: false
+        default: ''
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: publicar-painel
+  cancel-in-progress: false
+jobs:
+  painel:
+    name: ${{ inputs.commit_homologado == '' && 'Só conferir' || 'Publicar em zafegestao.pages.dev' }}
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      PROJETO: zafegestao
+      COMMIT_HOMOLOGADO: ${{ inputs.commit_homologado }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: publico
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Baixar o código da main
+        env:
+          ZAFE_CODIGO: ${{ secrets.ZAFE_CODIGO }}
+        run: |
+          publico/baixar-codigo.sh main codigo
+          echo "COMMIT_CODIGO=$(git -C codigo rev-parse HEAD)" >> "$GITHUB_ENV"
+      # Os scripts leem GITHUB_SHA e GITHUB_REF; aqui eles precisam ser os do código, não os deste repositório.
+      - name: Conferir o acesso ao Cloudflare
+        working-directory: codigo
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: ../publico/quieto.sh 'Acesso ao Cloudflare' env GITHUB_SHA="$COMMIT_CODIGO" sh scripts/publicar-painel.sh --so-conferir
+      - name: Testar
+        if: inputs.commit_homologado != ''
+        working-directory: codigo
+        run: |
+          ../publico/quieto.sh 'Commit informado é o da main' env GITHUB_REF=refs/heads/main GITHUB_SHA="$COMMIT_CODIGO" node scripts/painel-pages.cjs conferir
+          ../publico/quieto.sh 'Testes' npm test
+          ../publico/quieto.sh 'Ferramenta de publicação' npm ci --ignore-scripts
+      - name: Publicar
+        if: inputs.commit_homologado != ''
+        working-directory: codigo
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: ../publico/quieto.sh 'Publicação' env GITHUB_SHA="$COMMIT_CODIGO" sh scripts/publicar-painel.sh
+      - name: Conferir o painel publicado
+        if: inputs.commit_homologado != ''
+        working-directory: codigo
+        run: |
+          for tentativa in 1 2 3 4; do
+            sleep 15
+            ../publico/quieto.sh 'Painel no ar igual ao publicado' node scripts/painel-pages.cjs comparar --exigir-igual && exit 0
+          done
+          echo 'O painel no ar difere do publicado. Para voltar: Cloudflare, zafegestao, Deployments, Rollback.'
+          exit 1

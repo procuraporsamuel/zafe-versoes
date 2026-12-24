@@ -1,0 +1,197 @@
+name: Testar o ZAFE
+# Testa o código privado sem mostrá-lo: a saída dos testes fica escondida (quieto.sh).
+# Nunca adicione pull_request aqui nem use actions/checkout com o código do ZAFE.
+on:
+  workflow_dispatch:
+    inputs:
+      alvo:
+        description: 'main, número do pull request ou commit completo'
+        required: true
+        default: main
+        type: string
+run-name: Testar ZAFE ${{ inputs.alvo }}
+permissions:
+  contents: read
+concurrency:
+  group: testar-${{ inputs.alvo }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+env:
+  ALVO: ${{ inputs.alvo }}
+  GOTOOLCHAIN: local
+jobs:
+  cloud:
+    name: Cloud e backend
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: publico
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Baixar o código
+        env:
+          ZAFE_CODIGO: ${{ secrets.ZAFE_CODIGO }}
+        run: publico/baixar-codigo.sh "$ALVO" codigo
+      - working-directory: codigo
+        run: |
+          ../publico/quieto.sh 'Cloud e backend' npm test
+          for f in public/*.js; do ../publico/quieto.sh 'Sintaxe do painel' node --check "$f" || exit 1; done | sort -u
+  banco:
+    name: Banco de teste
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: zafe-somente-teste
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGHOST: 127.0.0.1
+      PGPASSWORD: zafe-somente-teste
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: publico
+      - name: Baixar o código
+        env:
+          ZAFE_CODIGO: ${{ secrets.ZAFE_CODIGO }}
+        run: publico/baixar-codigo.sh "$ALVO" codigo
+      - working-directory: codigo
+        run: ../publico/quieto.sh 'Banco de teste' npm run test:banco
+  agente:
+    name: Agente (${{ matrix.os }})
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: publico
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - name: Baixar o código
+        env:
+          ZAFE_CODIGO: ${{ secrets.ZAFE_CODIGO }}
+        run: publico/baixar-codigo.sh "$ALVO" codigo
+      - working-directory: codigo/rc5/Fonte
+        run: |
+          q=$GITHUB_WORKSPACE/publico/quieto.sh
+          bash "$q" 'Testes do agente' go test -count=1 -v ./...
+          bash "$q" 'Análise do agente' go vet ./...
+          export GOOS=windows GOARCH=amd64 CGO_ENABLED=0
+          bash "$q" 'Compilação para Windows' go build -trimpath -ldflags "-H windowsgui -X main.role=unified" -o "$RUNNER_TEMP/zafe.exe" .
+  windows-real:
+    name: Painel e coleta no Windows
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: publico
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.12'
+          cache: false
+      # anterior: estação de antes do login no painel. r14: 3.0.10, instalada antes da atualização.
+      - name: Baixar o código
+        env:
+          ZAFE_CODIGO: ${{ secrets.ZAFE_CODIGO }}
+        run: |
+          publico/baixar-codigo.sh "$ALVO" atual
+          publico/baixar-codigo.sh 83664c8a4a165860e6c170d369780c9fc6af42d1 anterior
+          publico/baixar-codigo.sh c08c4dd174f31b54ace4f4328d325ab27946ddb6 r14
+      # Projeto fictício, apontado para a própria máquina: nada sai para a nuvem.
+      - name: Compilar com um projeto Cloud inexistente
+        run: |
+          REF=zafetestesemnuvem000
+          echo "127.0.0.1 $REF.supabase.co" >> /c/Windows/System32/drivers/etc/hosts
+          FLAGS="-H windowsgui -X main.role=unified -X main.cloudProjectRef=$REF -X main.embeddedUpdatePublicKey=$(printf '1%.0s' {1..64})"
+          export CGO_ENABLED=0
+          for lado in atual anterior r14; do
+            (cd "$lado/rc5/Fonte" && bash "$GITHUB_WORKSPACE/publico/quieto.sh" "Compilação ($lado)" go build -buildvcs=false -trimpath -ldflags "$FLAGS" -o "$RUNNER_TEMP/zafe-$lado.exe" .)
+          done
+      - name: Servidor novo com estação anterior e estação nova
+        working-directory: atual/rc5/Fonte
+        run: |
+          export ZAFE_EXE_NOVO="$(cygpath -w "$RUNNER_TEMP/zafe-atual.exe")"
+          export ZAFE_EXE_ANTERIOR="$(cygpath -w "$RUNNER_TEMP/zafe-anterior.exe")"
+          bash "$GITHUB_WORKSPACE/publico/quieto.sh" 'Painel e estações' go test -count=1 -v -run TestRealPanelAndStations317 .
+      - name: Atualiza servidor e estação da R14 e volta o servidor
+        working-directory: atual/rc5/Fonte
+        run: |
+          export ZAFE_EXE_NOVO="$(cygpath -w "$RUNNER_TEMP/zafe-atual.exe")"
+          export ZAFE_EXE_INSTALADO="$(cygpath -w "$RUNNER_TEMP/zafe-r14.exe")"
+          bash "$GITHUB_WORKSPACE/publico/quieto.sh" 'Atualização da R14' go test -count=1 -v -timeout 20m -run TestRealUpgrade317 .
+  atualizacao-automatica:
+    name: Atualização automática no Windows (${{ matrix.perfil }})
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        perfil: [station, server]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: publico
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.12'
+          cache: false
+      # r14: 3.0.10, igual às instaladas, com a atualização automática bloqueada.
+      - name: Baixar o código
+        env:
+          ZAFE_CODIGO: ${{ secrets.ZAFE_CODIGO }}
+        run: |
+          publico/baixar-codigo.sh "$ALVO" atual
+          publico/baixar-codigo.sh c08c4dd174f31b54ace4f4328d325ab27946ddb6 r14
+      # Projeto e chave fictícios: nada sai para a nuvem e a chave real não é usada.
+      - name: Compilar as versões de teste
+        run: |
+          REF=zafetestesemnuvem000
+          echo "127.0.0.1 $REF.supabase.co" >> /c/Windows/System32/drivers/etc/hosts
+          echo "ZAFE_NUVEM_FICTICIA=$REF.supabase.co" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/pacotes"
+          echo "ZAFE_PACOTES=$(cygpath -w "$RUNNER_TEMP/pacotes")" >> "$GITHUB_ENV"
+          FLAGS="-H windowsgui -X main.role=unified -X main.cloudProjectRef=$REF -X main.embeddedUpdatePublicKey=ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
+          cp -r atual/rc5/Fonte seguinte
+          cp -r atual/rc5/Fonte quebrada
+          sed -i 's/^const version = "[0-9.]*"/const version = "3.0.990"/' seguinte/main.go
+          sed -i 's/^const version = "[0-9.]*"/const version = "3.0.991"/; s/^func run(dir string) error {/&\n\tif version != "" { return errors.New("versao quebrada de teste") }/' quebrada/main.go
+          grep -q 'versao quebrada' quebrada/main.go
+          export CGO_ENABLED=0
+          for lado in atual:atual/rc5/Fonte r14:r14/rc5/Fonte seguinte:seguinte quebrada:quebrada; do
+            (cd "${lado#*:}" && bash "$GITHUB_WORKSPACE/publico/quieto.sh" "Compilação (${lado%%:*})" go build -buildvcs=false -trimpath -ldflags "$FLAGS" -o "$RUNNER_TEMP/pacotes/zafe-${lado%%:*}.exe" .)
+          done
+      - name: Última instalação manual, atualização automática, falha e desligamento
+        working-directory: atual/rc5/Fonte
+        env:
+          ZAFE_PERFIL: ${{ matrix.perfil }}
+        run: bash "$GITHUB_WORKSPACE/publico/quieto.sh" 'Atualização automática' go test -count=1 -v -timeout 40m -run TestRealAutomaticUpdate315 .
